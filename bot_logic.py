@@ -1,1385 +1,417 @@
-import html
-import re
+"""Telegram 消息处理：触发判断、群聊记录、AI 对话、图片分析、群聊总结。"""
 
-from collections import defaultdict
+import asyncio
+import html
+import logging
+import re
+import time
 
 from telegram import Update
 from telegram.constants import ChatType
-
 from telegram.ext import ContextTypes
 
+import database
+from ai_logic import analyze_image, ask_agnes, get_user_model
 from config import (
-    MAX_HISTORY,
+    AI_COOLDOWN_SECONDS,
     AUTO_SUMMARY_MESSAGE_COUNT,
+    MAX_TELEGRAM_LENGTH,
+    SUMMARY_MAX_MESSAGES,
 )
-
-from ai_logic import (
-    ask_agnes,
-    analyze_image,
-    get_user_model,
-)
-
 from utils import (
-    get_message_text,
     build_quote_context,
     edit_ai_message,
     format_ai_reply,
+    get_message_text,
+    split_text,
 )
 
-from database import (
-    save_message,
-    get_message_count,
-    get_messages,
-    clear_messages,
-)
-
-
-# ============================================================
-# 群聊内存历史
-# ============================================================
-
-group_history = defaultdict(list)
-
-
-# ============================================================
-# 无意义消息
-# ============================================================
+logger = logging.getLogger(__name__)
 
 IGNORED_MESSAGES = {
-
-    "你好",
-    "嗨",
-    "哈喽",
-    "hello",
-    "hi",
-    "早",
-    "早上好",
-    "晚上好",
-    "晚安",
-    "哈哈",
-    "哈哈哈",
-    "哈哈哈哈",
-    "嗯",
-    "哦",
-    "噢",
-    "啊",
-    "好的",
-    "好",
-    "收到",
-    "ok",
-    "OK",
-    "666",
-    "6",
-
+    "你好", "嗨", "哈喽", "hello", "hi", "早", "早上好", "晚上好", "晚安",
+    "哈哈", "哈哈哈", "哈哈哈哈", "嗯", "哦", "噢", "啊", "好的", "好",
+    "收到", "ok", "666", "6",
 }
 
+CHAT_SYSTEM_PROMPT = (
+    "你是一个智能 Telegram AI 助手。\n\n"
+    "你的回答会直接发送到 Telegram。\n\n"
+    "要求：\n"
+    "1. 使用自然、清晰的中文。\n"
+    "2. 不要输出 HTML 标签。\n"
+    "3. 可以使用 Markdown。\n"
+    "4. 重要结论可以加粗。\n"
+    "5. 可以使用 emoji 小标题。\n"
+    "6. 不要把内容挤成一大段。\n"
+    "7. 每个主要观点之间留一个空行。\n"
+    "8. 列表使用 - 或 1. 2. 3.。\n"
+    "9. 简单问题直接回答。\n"
+    "10. 如果用户引用了消息，必须结合引用内容。\n"
+)
 
-# ============================================================
-# 判断是否有意义
-# ============================================================
+_MAX_PHOTO_BYTES = 10_000_000
+# 自动总结失败后 10 分钟内不重试，避免每条新消息都烧一次额度。
+_SUMMARY_FAILURE_COOLDOWN = 600
 
-def is_meaningful_message(text):
+_summary_locks: dict[int, asyncio.Lock] = {}
+_summary_cooldown_until: dict[int, float] = {}
+_last_ai_at: dict[int, float] = {}
 
-    if not text:
+
+def is_meaningful_message(text: str) -> bool:
+    cleaned = (text or "").strip()
+    return len(cleaned) > 1 and cleaned.lower() not in IGNORED_MESSAGES
+
+
+def _entity_text(text: str, entity) -> str:
+    """Telegram 的 entity offset/length 以 UTF-16 码元计，不能直接切 Python 字符串。"""
+    encoded = text.encode("utf-16-le")
+    start = entity.offset * 2
+    end = start + entity.length * 2
+    return encoded[start:end].decode("utf-16-le", errors="ignore")
+
+
+def text_mentions_bot(text: str, entities, bot_id, bot_username) -> bool:
+    for entity in entities or []:
+        if entity.type == "text_mention" and entity.user and entity.user.id == bot_id:
+            return True
+        if entity.type == "mention" and bot_username:
+            if _entity_text(text, entity).lower() == f"@{bot_username.lower()}":
+                return True
+    if bot_username and text:
+        pattern = rf"@{re.escape(bot_username)}\b"
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    return False
+
+
+def strip_bot_mention(text: str, bot_username) -> str:
+    if not bot_username:
+        return text.strip()
+    pattern = rf"@{re.escape(bot_username)}\b"
+    return re.sub(pattern, "", text, flags=re.IGNORECASE).strip()
+
+
+async def _bot_identity(context) -> tuple[int | None, str | None]:
+    """机器人 ID/用户名启动后由框架缓存，不必每条消息都调 get_me。"""
+    bot = context.bot
+    if getattr(bot, "id", None) and getattr(bot, "username", None):
+        return bot.id, bot.username
+    cached = context.bot_data.get("bot_identity")
+    if cached:
+        return cached
+    me = await bot.get_me()
+    identity = (me.id, me.username)
+    context.bot_data["bot_identity"] = identity
+    return identity
+
+
+def _ai_cooldown_ok(user_id: int) -> bool:
+    if AI_COOLDOWN_SECONDS <= 0:
+        return True
+    now = time.monotonic()
+    if now - _last_ai_at.get(user_id, 0) < AI_COOLDOWN_SECONDS:
         return False
-
-
-    cleaned = text.strip()
-
-
-    if not cleaned:
-        return False
-
-
-    if cleaned in IGNORED_MESSAGES:
-        return False
-
-
-    if len(cleaned) <= 1:
-        return False
-
-
+    _last_ai_at[user_id] = now
+    if len(_last_ai_at) > 1000:  # 顺手清理过期记录，避免字典无限涨
+        cutoff = now - AI_COOLDOWN_SECONDS
+        for uid in [u for u, t in _last_ai_at.items() if t < cutoff]:
+            del _last_ai_at[uid]
     return True
 
 
 # ============================================================
-# 获取机器人用户名
+# 群聊总结（手动与自动共用一套逻辑）
 # ============================================================
 
-async def get_bot_username(context):
-
-    try:
-
-        me = await context.bot.get_me()
-
-        return me.username
-
-    except Exception as e:
-
-        print(
-            "[BOT] 获取机器人用户名失败：",
-            repr(e)
-        )
-
-        return None
-
-
-# ============================================================
-# 添加群聊历史
-# ============================================================
-
-def add_group_history(
-    chat_id,
-    user_name,
-    text,
-    message_id
-):
-
-    group_history[chat_id].append({
-
-        "user": user_name,
-
-        "text": text,
-
-        "message_id": message_id
-
-    })
-
-
-    if len(group_history[chat_id]) > MAX_HISTORY:
-
-        group_history[chat_id].pop(0)
-
-
-# ============================================================
-# 清理群聊内存历史
-# ============================================================
-
-def clear_group_history(chat_id):
-
-    group_history.pop(
-        chat_id,
-        None
+def _format_history(history: list[dict]) -> str:
+    return "\n\n".join(
+        f"[MSG:{index}]\n用户：{item['user']}\n内容：{item['text']}"
+        for index, item in enumerate(history, start=1)
     )
 
 
-# ============================================================
-# 自动群聊总结
-# ============================================================
-
-async def auto_summary(
-    chat_id,
-    context
-):
-
-    messages = get_messages(
-        chat_id
-    )
-
-
-    if len(messages) < AUTO_SUMMARY_MESSAGE_COUNT:
-
-        return False
-
-
-    print("=" * 60)
-
-    print(
-        "[AUTO SUMMARY] 开始自动总结"
-    )
-
-    print(
-        f"[AUTO SUMMARY] Chat ID：{chat_id}"
-    )
-
-    print(
-        f"[AUTO SUMMARY] 消息数量：{len(messages)}"
-    )
-
-    print("=" * 60)
-
-
-    formatted_lines = []
-
-
-    for index, item in enumerate(
-        messages,
-        start=1
-    ):
-
-        formatted_lines.append(
-
-            f"[MSG:{index}]\n"
-            f"用户：{item['user']}\n"
-            f"内容：{item['text']}"
-
-        )
-
-
-    formatted_history = "\n\n".join(
-        formatted_lines
-    )
-
-
-    system_prompt = (
-
+def _summary_system_prompt(with_topic_links: bool) -> str:
+    prompt = (
         "你是一个 Telegram 群聊总结助手。\n\n"
-
-        "请总结下面这段群聊。\n\n"
-
+        "请根据聊天记录总结最近的讨论内容。\n\n"
         "要求：\n"
-
-        "1. 过滤无意义的闲聊和打招呼。\n"
-        "2. 找出主要讨论话题。\n"
-        "3. 总结重要观点、问题和结论。\n"
-        "4. 不要编造不存在的信息。\n"
-        "5. 使用自然中文。\n"
-        "6. 使用 Markdown 排版。\n"
-        "7. 使用简洁的 emoji 小标题。\n"
-        "8. 不需要输出消息链接。\n"
-        "9. 不需要输出 MSG 编号。\n"
-        "10. 如果聊天内容没有明确结论，不要强行制造结论。\n\n"
-
-        "最后给出：\n"
-        "💡 **总体结论**"
-
+        "1. 过滤无意义的闲聊、打招呼和简单回应。\n"
+        "2. 找出主要讨论话题，总结重要观点、问题和结论。\n"
+        "3. 不要编造聊天记录中不存在的内容，没有明确结论时不要强行制造结论。\n"
+        "4. 使用自然中文和 Markdown 排版，重要内容可以使用 **加粗**。\n"
+        "5. 使用简洁的 emoji 小标题。\n"
     )
-
-
-    try:
-
-        reply = ask_agnes(
-
-            prompt=(
-
-                "以下是需要总结的群聊记录：\n\n"
-
-                + formatted_history
-
-            ),
-
-            system_prompt=system_prompt
-
+    if with_topic_links:
+        prompt += (
+            "6. 每个主要话题必须使用：[TOPIC:话题标题|MSG:消息编号]\n"
+            "7. MSG 必须是聊天记录中真实存在的编号，每个话题只选一条最有代表性的消息。\n"
+            "8. 不要输出完整 URL，不要生成“相关消息”区域。\n"
         )
+    else:
+        prompt += "6. 不需要输出消息链接，也不需要输出 MSG 编号。\n"
+    return prompt + "\n最后给出：\n💡 **总体结论**"
 
 
-        if not reply:
+def chat_link_prefix(chat_id: int, username: str | None) -> str:
+    if username:
+        return f"https://t.me/{username}"
+    cid = str(chat_id)
+    cid = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
+    return f"https://t.me/c/{cid}"
 
+
+def apply_topic_links(result: str, history: list[dict], link_prefix: str) -> str:
+    """把 AI 输出的 [TOPIC:标题|MSG:n] 换成可点击的消息链接，并完成 HTML 排版。"""
+    result = re.sub(r"https?://t\.me/[^\s)\]>]+", "", result)
+    result = re.sub(
+        r"\n*🔗\s*(?:\*\*)?相关消息(?:\*\*)?.*", "", result, flags=re.S
+    ).strip()
+
+    links: dict[str, tuple[str, str]] = {}
+
+    def replace_topic(match: re.Match) -> str:
+        title = match.group(1).strip()
+        index = int(match.group(2))
+        if not 1 <= index <= len(history):
+            return f"📌 {title}"
+        placeholder = chr(0xE000) + f"topic{len(links)}" + chr(0xE001)
+        links[placeholder] = (
+            title,
+            f"{link_prefix}/{history[index - 1]['message_id']}",
+        )
+        return placeholder
+
+    result = re.sub(r"\[TOPIC:(.*?)\|MSG:(\d+)\]", replace_topic, result)
+    final_text = format_ai_reply(result)
+    for placeholder, (title, link) in links.items():
+        anchor = (
+            f'<a href="{html.escape(link, quote=True)}">'
+            f"📌 {html.escape(title)}</a>"
+        )
+        final_text = final_text.replace(placeholder, anchor)
+    return final_text
+
+
+async def _send_formatted(context, chat_id: int, formatted: str,
+                          edit_message_id: int | None = None) -> None:
+    """发送已排版的 HTML 长文本：过长拆多条，HTML 失败退回纯文本。"""
+    chunks = split_text(formatted, MAX_TELEGRAM_LENGTH - 100) or [formatted]
+    for index, chunk in enumerate(chunks):
+        if index == 0 and edit_message_id is not None:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=edit_message_id, text=chunk,
+                    parse_mode="HTML", disable_web_page_preview=True,
+                )
+                continue
+            except Exception:
+                logger.warning("总结 HTML 编辑失败，退回纯文本", exc_info=True)
+                plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=edit_message_id,
+                    text=plain[:MAX_TELEGRAM_LENGTH],
+                    disable_web_page_preview=True,
+                )
+                continue
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id, text=chunk, parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            logger.warning("总结 HTML 发送失败，退回纯文本", exc_info=True)
+            plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+            await context.bot.send_message(
+                chat_id=chat_id, text=plain[:MAX_TELEGRAM_LENGTH],
+                disable_web_page_preview=True,
+            )
+
+
+async def auto_summary(chat_id: int, context) -> bool:
+    """攒满阈值后自动总结最旧的一批消息。成功才删除被总结的那批，
+    总结期间新到的消息保留；失败进入冷却，不逐条重试。"""
+    lock = _summary_locks.setdefault(chat_id, asyncio.Lock())
+    if lock.locked() or time.monotonic() < _summary_cooldown_until.get(chat_id, 0):
+        return False
+    async with lock:
+        history = database.get_oldest_messages(chat_id, AUTO_SUMMARY_MESSAGE_COUNT)
+        if len(history) < AUTO_SUMMARY_MESSAGE_COUNT:
             return False
-
-
-        formatted_reply = format_ai_reply(
-            reply
-        )
-
-
-        await context.bot.send_message(
-
-            chat_id=chat_id,
-
-            text=(
-                "📝 <b>群聊自动总结</b>\n\n"
-                + formatted_reply
-            ),
-
-            parse_mode="HTML",
-
-            disable_web_page_preview=True
-
-        )
-
-
-        clear_messages(
-            chat_id
-        )
-
-
-        clear_group_history(
-            chat_id
-        )
-
-
-        print(
-            "[AUTO SUMMARY] 总结完成，已清理旧消息"
-        )
-
-
+        try:
+            reply = await ask_agnes(
+                prompt="以下是需要总结的群聊记录：\n\n" + _format_history(history),
+                system_prompt=_summary_system_prompt(with_topic_links=False),
+            )
+            if not reply or reply == "AI 返回了空内容。":
+                raise RuntimeError("AI 没有返回总结内容")
+            await _send_formatted(
+                context, chat_id,
+                "📝 <b>群聊自动总结</b>\n\n" + format_ai_reply(reply),
+            )
+        except Exception:
+            logger.exception(
+                "自动总结失败 chat_id=%s，记录保留，冷却 %s 秒",
+                chat_id, _SUMMARY_FAILURE_COOLDOWN,
+            )
+            _summary_cooldown_until[chat_id] = (
+                time.monotonic() + _SUMMARY_FAILURE_COOLDOWN
+            )
+            return False
+        database.delete_messages_by_id([item["id"] for item in history])
+        logger.info("自动总结完成 chat_id=%s messages=%s", chat_id, len(history))
         return True
 
 
-    except Exception as e:
-
-        print("=" * 60)
-
-        print(
-            "[AUTO SUMMARY] 总结失败"
-        )
-
-        print(
-            repr(e)
-        )
-
-        print("=" * 60)
-
-        # 总结失败时绝对不删除数据库。
-
-        return False
-
-
-# ============================================================
-# /summary
-# ============================================================
-
-async def handle_summary(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    if not update.message:
+async def handle_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_chat:
         return
-
-
     chat = update.effective_chat
-
-
-    if not chat:
-        return
-
-
-    chat_id = chat.id
-
-
-    # --------------------------------------------------------
-    # 优先 SQLite
-    # --------------------------------------------------------
-
-    history = get_messages(
-        chat_id
-    )
-
-
-    # --------------------------------------------------------
-    # SQLite 没数据则使用内存
-    # --------------------------------------------------------
-
-    if not history:
-
-        history = group_history.get(
-            chat_id,
-            []
-        )
-
-
+    history = database.get_recent_messages(chat.id, SUMMARY_MAX_MESSAGES)
     if len(history) < 3:
-
         await update.message.reply_text(
-
             "📝 目前记录太少，至少需要 3 条有效消息才能进行总结。"
-
         )
-
         return
 
-
-    status_msg = await update.message.reply_text(
-
-        "📝 正在生成群聊总结……"
-
-    )
-
-
-    # --------------------------------------------------------
-    # Telegram 消息链接
-    # --------------------------------------------------------
-
-    if chat.username:
-
-        chat_link_prefix = (
-            f"https://t.me/{chat.username}"
-        )
-
-    else:
-
-        cid = str(chat_id)
-
-
-        if cid.startswith("-100"):
-
-            cid = cid[4:]
-
-        else:
-
-            cid = cid.replace(
-                "-",
-                ""
-            )
-
-
-        chat_link_prefix = (
-            f"https://t.me/c/{cid}"
-        )
-
-
-    # --------------------------------------------------------
-    # 构造聊天记录
-    # --------------------------------------------------------
-
-    formatted_lines = []
-
-
-    for index, item in enumerate(
-        history,
-        start=1
-    ):
-
-        formatted_lines.append(
-
-            f"[MSG:{index}]\n"
-            f"用户：{item['user']}\n"
-            f"内容：{item['text']}"
-
-        )
-
-
-    formatted_history = "\n\n".join(
-        formatted_lines
-    )
-
-
-    # --------------------------------------------------------
-    # Summary Prompt
-    # --------------------------------------------------------
-
-    system_prompt = (
-
-        "你是一个群聊总结助手。\n\n"
-
-        "请根据聊天记录总结最近的讨论内容。\n\n"
-
-        "要求：\n"
-
-        "1. 自动过滤无意义的打招呼、寒暄和简单回应。\n"
-
-        "2. 找出 3-5 个主要话题。\n"
-
-        "3. 每个话题简洁说明。\n"
-
-        "4. 不要编造聊天记录中不存在的内容。\n"
-
-        "5. 使用自然中文。\n"
-
-        "6. 使用 Markdown 排版。\n"
-
-        "7. 重要内容可以使用 **加粗**。\n"
-
-        "8. 使用 emoji 小标题。\n\n"
-
-        "9. 每个主要话题必须使用：\n"
-        "[TOPIC:话题标题|MSG:消息编号]\n\n"
-
-        "10. MSG 必须是真实存在的 MSG 编号。\n"
-
-        "11. 每个话题只选择一条最有代表性的消息。\n"
-
-        "12. 不要输出完整 URL。\n"
-
-        "13. 不要生成“相关消息”区域。\n"
-
-        "14. 最后使用：\n"
-        "💡 **总体结论**\n\n"
-
-        "然后给出整体总结。"
-
-    )
-
-
+    status_msg = await update.message.reply_text("📝 正在生成群聊总结……")
     try:
-
-        response = ask_agnes(
-
-            prompt=(
-
-                "以下是聊天记录：\n\n"
-
-                + formatted_history
-
-            ),
-
-            system_prompt=system_prompt
-
+        response = await ask_agnes(
+            prompt="以下是聊天记录：\n\n" + _format_history(history),
+            system_prompt=_summary_system_prompt(with_topic_links=True),
         )
-
-
-        if not response:
-
-            raise RuntimeError(
-                "AI 没有返回总结内容。"
-            )
-
-
-        result = response.strip()
-
-
-        # ----------------------------------------------------
-        # 删除 AI 生成的 Telegram URL
-        # ----------------------------------------------------
-
-        result = re.sub(
-
-            r"https?://t\.me/[^\s)\]>]+",
-
-            "",
-
-            result
-
+        if not response or response == "AI 返回了空内容。":
+            raise RuntimeError("AI 没有返回总结内容")
+        final_text = apply_topic_links(
+            response, history, chat_link_prefix(chat.id, chat.username)
         )
-
-
-        # ----------------------------------------------------
-        # 删除相关消息区域
-        # ----------------------------------------------------
-
-        result = re.sub(
-
-            r"\n*🔗\s*(?:\*\*)?相关消息(?:\*\*)?.*",
-
-            "",
-
-            result,
-
-            flags=re.S
-
-        ).strip()
-
-
-        # ----------------------------------------------------
-        # TOPIC
-        # ----------------------------------------------------
-
-        topic_pattern = re.compile(
-
-            r"\[TOPIC:(.*?)\|MSG:(\d+)\]"
-
+        await _send_formatted(
+            context, chat.id, final_text, edit_message_id=status_msg.message_id
         )
-
-
-        topic_links = {}
-
-        topic_counter = 0
-
-
-        def replace_topic(match):
-
-            nonlocal topic_counter
-
-
-            topic_title = (
-                match.group(1).strip()
-            )
-
-
-            try:
-
-                msg_index = int(
-                    match.group(2)
-                )
-
-            except ValueError:
-
-                return (
-                    f"📌 {topic_title}"
-                )
-
-
-            if (
-
-                msg_index < 1
-
-                or
-
-                msg_index > len(history)
-
-            ):
-
-                return (
-                    f"📌 {topic_title}"
-                )
-
-
-            target_message = history[
-                msg_index - 1
-            ]
-
-
-            msg_link = (
-                f"{chat_link_prefix}/"
-                f"{target_message['message_id']}"
-            )
-
-
-            placeholder = (
-
-                f"TOPICLINKPLACEHOLDER"
-                f"{topic_counter}"
-
-            )
-
-
-            topic_links[placeholder] = (
-
-                topic_title,
-
-                msg_link
-
-            )
-
-
-            topic_counter += 1
-
-
-            return placeholder
-
-
-        result = topic_pattern.sub(
-
-            replace_topic,
-
-            result
-
+    except Exception:
+        logger.exception("群聊总结失败 chat_id=%s", chat.id)
+        await _edit_plain(
+            context, chat.id, status_msg.message_id, "❌ 群聊总结失败，请稍后再试。"
         )
-
-
-        # ----------------------------------------------------
-        # Markdown → HTML
-        # ----------------------------------------------------
-
-        final_text = format_ai_reply(
-            result
-        )
-
-
-        # ----------------------------------------------------
-        # 恢复 Topic 链接
-        # ----------------------------------------------------
-
-        for (
-
-            placeholder,
-
-            (
-
-                topic_title,
-
-                msg_link
-
-            )
-
-        ) in topic_links.items():
-
-            anchor = (
-
-                f'<a href="'
-                f'{html.escape(msg_link, quote=True)}'
-                f'">'
-                f'📌 {html.escape(topic_title)}'
-                f'</a>'
-
-            )
-
-
-            final_text = final_text.replace(
-
-                placeholder,
-
-                anchor
-
-            )
-
-
-        # ----------------------------------------------------
-        # 发送结果
-        # ----------------------------------------------------
-
-        try:
-
-            await context.bot.edit_message_text(
-
-                chat_id=chat_id,
-
-                message_id=status_msg.message_id,
-
-                text=final_text,
-
-                parse_mode="HTML",
-
-                disable_web_page_preview=True
-
-            )
-
-        except Exception as edit_error:
-
-            print(
-                "[SUMMARY] HTML 发送失败：",
-                repr(edit_error)
-            )
-
-
-            plain_text = re.sub(
-
-                r"<[^>]+>",
-
-                "",
-
-                final_text
-
-            )
-
-
-            await context.bot.edit_message_text(
-
-                chat_id=chat_id,
-
-                message_id=status_msg.message_id,
-
-                text=plain_text[:4000],
-
-                disable_web_page_preview=True
-
-            )
-
-
-    except Exception as e:
-
-        print("=" * 60)
-
-        print(
-            "[SUMMARY] 群聊总结失败"
-        )
-
-        print(
-            repr(e)
-        )
-
-        print("=" * 60)
-
-
-        try:
-
-            await context.bot.edit_message_text(
-
-                chat_id=chat_id,
-
-                message_id=status_msg.message_id,
-
-                text=(
-
-                    "❌ 群聊总结失败\n\n"
-
-                    f"{str(e)}"
-
-                )
-
-            )
-
-        except Exception as edit_error:
-
-            print(
-                "[SUMMARY] 错误消息发送失败：",
-                repr(edit_error)
-            )
 
 
 # ============================================================
 # 普通消息处理
 # ============================================================
 
-async def handle_message(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    if not update.message:
+def _record_group_message(chat, message, user_name: str, text: str) -> None:
+    """群聊有效消息入库供总结，包括图片 caption 与未 @ 的普通消息。"""
+    record_text = text.strip()
+    if message.photo and not record_text:
+        record_text = "[发送了一张图片]"
+    if not record_text or record_text.startswith("/"):
         return
+    if record_text != "[发送了一张图片]" and not is_meaningful_message(record_text):
+        return
+    try:
+        database.save_message(chat.id, message.message_id, user_name, record_text)
+    except Exception:
+        logger.exception("保存群聊消息失败 chat_id=%s", chat.id)
 
 
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
     chat = update.effective_chat
-
     user = update.effective_user
-
-
-    if not chat or not user:
+    if not message or not chat or not user:
         return
 
+    bot_id, bot_username = await _bot_identity(context)
+    text = get_message_text(message)
+    quote_context = build_quote_context(message)
+    is_private = chat.type == ChatType.PRIVATE
+    entities = message.entities or message.caption_entities
+    is_mentioned = text_mentions_bot(text, entities, bot_id, bot_username)
+    replied = message.reply_to_message
+    replied_user = replied.from_user if replied else None
+    is_reply_to_bot = bool(replied_user and bot_id and replied_user.id == bot_id)
+    user_name = user.first_name or user.username or "Anonymous"
 
-    chat_id = chat.id
+    # 先记录再判断触发：图片 caption、未 @ 的普通消息也要进总结记录。
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        _record_group_message(chat, message, user_name, text)
+        try:
+            if database.get_message_count(chat.id) >= AUTO_SUMMARY_MESSAGE_COUNT:
+                # 后台跑，不堵住当前这条消息的回复。
+                context.application.create_task(auto_summary(chat.id, context))
+        except Exception:
+            logger.exception("自动总结调度失败 chat_id=%s", chat.id)
 
+    triggered = is_private or is_mentioned or is_reply_to_bot
 
-    user_name = (
-
-        user.first_name
-
-        or user.username
-
-        or "Anonymous"
-
-    )
-
-
-    # --------------------------------------------------------
-    # Bot Username
-    # --------------------------------------------------------
-
-    bot_username = await get_bot_username(
-        context
-    )
-
-
-    # --------------------------------------------------------
-    # 当前消息文字
-    # --------------------------------------------------------
-
-    text = get_message_text(
-        update.message
-    )
-
-
-    # --------------------------------------------------------
-    # 引用上下文
-    # --------------------------------------------------------
-
-    quote_context = build_quote_context(
-        update.message
-    )
-
-
-    # --------------------------------------------------------
-    # 私聊
-    # --------------------------------------------------------
-
-    is_private = (
-
-        chat.type
-        == ChatType.PRIVATE
-
-    )
-
-
-    # --------------------------------------------------------
-    # @机器人
-    # --------------------------------------------------------
-
-    is_mentioned = False
-
-
-    if bot_username and text:
-
-        mention = (
-            f"@{bot_username.lower()}"
-        )
-
-
-        is_mentioned = (
-
-            mention
-            in text.lower()
-
-        )
-
-
-    # --------------------------------------------------------
-    # 回复机器人
-    # --------------------------------------------------------
-
-    is_reply_to_bot = False
-
-
-    if update.message.reply_to_message:
-
-        replied_user = (
-
-            update.message
-            .reply_to_message
-            .from_user
-
-        )
-
-
-        if replied_user:
-
-            if (
-
-                replied_user.username
-
-                and bot_username
-
-                and (
-
-                    replied_user.username.lower()
-                    == bot_username.lower()
-
-                )
-
-            ):
-
-                is_reply_to_bot = True
-
-
-    # ========================================================
-    # 图片处理
-    # ========================================================
-
+    # 图片：本条带图，或回复了一张图
     target_photo = None
-
-
-    if update.message.photo:
-
-        target_photo = (
-            update.message.photo[-1]
-        )
-
-
-    elif (
-
-        update.message.reply_to_message
-
-        and update.message.reply_to_message.photo
-
-    ):
-
-        target_photo = (
-
-            update.message
-            .reply_to_message
-            .photo[-1]
-
-        )
-
+    if message.photo:
+        target_photo = message.photo[-1]
+    elif replied and replied.photo:
+        target_photo = replied.photo[-1]
 
     if target_photo:
-
-        allowed = (
-
-            is_private
-
-            or is_mentioned
-
-            or is_reply_to_bot
-
-        )
-
-
-        if not allowed:
+        if not triggered:
             return
-
-
-        user_prompt = text
-
-
-        if bot_username:
-
-            user_prompt = user_prompt.replace(
-
-                f"@{bot_username}",
-
-                ""
-
-            )
-
-
-        user_prompt = user_prompt.strip()
-
-
-        processing_msg = (
-
-            await update.message.reply_text(
-
-                "🖼️ 正在看图……"
-
-            )
-
-        )
-
-
+        if target_photo.file_size and target_photo.file_size > _MAX_PHOTO_BYTES:
+            await message.reply_text("🖼️ 这张图片太大了，换一张小一点的试试。")
+            return
+        if not _ai_cooldown_ok(user.id):
+            await message.reply_text("⏳ 太快了，稍等几秒再问我。")
+            return
+        processing_msg = await message.reply_text("🖼️ 正在看图……")
         try:
-
             reply = await analyze_image(
-
-                target_photo,
-
-                user_prompt,
-
-                quote_context
-
+                target_photo, strip_bot_mention(text, bot_username), quote_context
             )
-
-
-            await edit_ai_message(
-
-                context,
-
-                chat_id,
-
-                processing_msg.message_id,
-
-                reply
-
+            await edit_ai_message(context, chat.id, processing_msg.message_id, reply)
+        except Exception:
+            logger.exception("图片分析失败 chat_id=%s", chat.id)
+            await _edit_plain(
+                context, chat.id, processing_msg.message_id,
+                "❌ 图片分析失败，请稍后再试。",
             )
-
-
-        except Exception as e:
-
-            print(
-                "[IMAGE] 图片分析失败：",
-                repr(e)
-            )
-
-
-            await context.bot.edit_message_text(
-
-                chat_id=chat_id,
-
-                message_id=processing_msg.message_id,
-
-                text=(
-
-                    "❌ 图片分析失败\n\n"
-
-                    f"{str(e)}"
-
-                )
-
-            )
-
-
         return
 
-
-    # ========================================================
-    # 普通文字
-    # ========================================================
-
-    if not text.strip():
+    if not text.strip() or not triggered:
         return
 
-
-    # ========================================================
-    # 群聊记录
-    # ========================================================
-
-    if chat.type in (
-
-        ChatType.GROUP,
-
-        ChatType.SUPERGROUP
-
-    ):
-
-        if not text.startswith("/"):
-
-            if is_meaningful_message(text):
-
-                # ------------------------------------------------
-                # 内存
-                # ------------------------------------------------
-
-                add_group_history(
-
-                    chat_id,
-
-                    user_name,
-
-                    text,
-
-                    update.message.message_id
-
-                )
-
-
-                # ------------------------------------------------
-                # SQLite
-                # ------------------------------------------------
-
-                try:
-
-                    save_message(
-
-                        chat_id,
-
-                        update.message.message_id,
-
-                        user_name,
-
-                        text
-
-                    )
-
-                except Exception as e:
-
-                    print(
-                        "[DATABASE] 保存消息失败：",
-                        repr(e)
-                    )
-
-
-                # ------------------------------------------------
-                # 自动总结
-                # ------------------------------------------------
-
-                try:
-
-                    message_count = (
-
-                        get_message_count(
-                            chat_id
-                        )
-
-                    )
-
-
-                    if (
-
-                        message_count
-                        >= AUTO_SUMMARY_MESSAGE_COUNT
-
-                    ):
-
-                        await auto_summary(
-
-                            chat_id,
-
-                            context
-
-                        )
-
-                except Exception as e:
-
-                    print(
-                        "[AUTO SUMMARY] 检查失败：",
-                        repr(e)
-                    )
-
-
-    # ========================================================
-    # 判断是否触发 AI
-    # ========================================================
-
-    if not (
-
-        is_private
-
-        or is_mentioned
-
-        or is_reply_to_bot
-
-    ):
-
-        return
-
-
-    # ========================================================
-    # 去掉 @机器人
-    # ========================================================
-
-    prompt = text
-
-
-    if bot_username:
-
-        prompt = prompt.replace(
-
-            f"@{bot_username}",
-
-            ""
-
-        )
-
-
-    prompt = prompt.strip()
-
-
-    # --------------------------------------------------------
-    # 空问题
-    # --------------------------------------------------------
-
+    prompt = strip_bot_mention(text, bot_username)
     if not prompt:
-
         if quote_context:
-
-            prompt = (
-                "请分析一下我引用的这条消息。"
-            )
-
+            prompt = "请分析一下我引用的这条消息。"
         else:
-
             return
+    if not _ai_cooldown_ok(user.id):
+        await message.reply_text("⏳ 太快了，稍等几秒再问我。")
+        return
 
-
-    # ========================================================
-    # 发送处理中消息
-    # ========================================================
-
-    processing_msg = (
-
-        await update.message.reply_text(
-
-            "🤔"
-
-        )
-
-    )
-
-
+    processing_msg = await message.reply_text("🤔")
     try:
-
-        # ----------------------------------------------------
-        # System Prompt
-        # ----------------------------------------------------
-
-        system_prompt = (
-
-            "你是一个智能 Telegram AI 助手。\n\n"
-
-            "你的回答会直接发送到 Telegram。\n\n"
-
-            "要求：\n"
-
-            "1. 使用自然、清晰的中文。\n"
-            "2. 不要输出 HTML 标签。\n"
-            "3. 可以使用 Markdown。\n"
-            "4. 重要结论可以加粗。\n"
-            "5. 可以使用 emoji 小标题。\n"
-            "6. 不要把内容挤成一大段。\n"
-            "7. 每个主要观点之间留一个空行。\n"
-            "8. 列表使用 - 或 1. 2. 3.。\n"
-            "9. 简单问题直接回答。\n"
-            "10. 如果用户引用了消息，必须结合引用内容。\n"
-
+        final_prompt = quote_context + (
+            "\n【用户当前问题】\n--------------------\n"
+            f"{prompt}\n--------------------"
+        )
+        logger.info(
+            "AI 请求 chat_type=%s model=%s prompt_len=%s",
+            chat.type, get_user_model(user.id), len(prompt),
+        )
+        reply = await ask_agnes(
+            final_prompt, user_id=user.id, system_prompt=CHAT_SYSTEM_PROMPT
+        )
+        await edit_ai_message(context, chat.id, processing_msg.message_id, reply)
+    except Exception:
+        logger.exception("AI 请求失败 chat_id=%s", chat.id)
+        await _edit_plain(
+            context, chat.id, processing_msg.message_id, "❌ 请求失败，请稍后再试。"
         )
 
 
-        # ----------------------------------------------------
-        # Final Prompt
-        # ----------------------------------------------------
-
-        final_prompt = ""
-
-
-        if quote_context:
-
-            final_prompt += quote_context
-
-
-        final_prompt += (
-
-            "\n【用户当前问题】\n"
-
-            "--------------------\n"
-
-            f"{prompt}\n"
-
-            "--------------------"
-
+async def _edit_plain(context, chat_id: int, message_id: int, text: str) -> None:
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=message_id, text=text
         )
-
-
-        # ----------------------------------------------------
-        # Current Model
-        # ----------------------------------------------------
-
-        current_model = get_user_model(
-            user.id
-        )
-
-
-        print("=" * 60)
-
-        print(
-            "[AI] 收到用户问题"
-        )
-
-        print(
-            f"[AI] 用户：{user_name}"
-        )
-
-        print(
-            f"[AI] 模型：{current_model}"
-        )
-
-        print(
-            f"[AI] 问题：{prompt}"
-        )
-
-        print("=" * 60)
-
-
-        # ----------------------------------------------------
-        # AI Request
-        # ----------------------------------------------------
-
-        reply = ask_agnes(
-
-            final_prompt,
-
-            user_id=user.id,
-
-            system_prompt=system_prompt
-
-        )
-
-
-        # ----------------------------------------------------
-        # Send Reply
-        # ----------------------------------------------------
-
-        await edit_ai_message(
-
-            context,
-
-            chat_id,
-
-            processing_msg.message_id,
-
-            reply
-
-        )
-
-
-    except Exception as e:
-
-        print("=" * 60)
-
-        print(
-            "[AI] 请求失败"
-        )
-
-        print(
-            repr(e)
-        )
-
-        print("=" * 60)
-
-
-        try:
-
-            await context.bot.edit_message_text(
-
-                chat_id=chat_id,
-
-                message_id=processing_msg.message_id,
-
-                text=(
-
-                    "❌ 请求失败\n\n"
-
-                    f"{str(e)}"
-
-                )
-
-            )
-
-        except Exception as edit_error:
-
-            print(
-                "[AI] 错误消息发送失败：",
-                repr(edit_error)
-            )
+    except Exception:
+        logger.warning("错误提示编辑失败", exc_info=True)
